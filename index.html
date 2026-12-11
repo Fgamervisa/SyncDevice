@@ -2,15 +2,18 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SyncDevice - WebRTC latency sim</title>
 <style>
  body{font:14px system-ui,sans-serif;margin:16px;max-width:900px;background:#111;color:#ddd}
  fieldset{border:1px solid #444;margin:8px 0;padding:8px}
- input[type=number]{width:70px} textarea{width:100%;height:70px;font:11px monospace}
- button{margin:2px} .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+ input[type=number]{width:70px} input[type=text]{width:100%;max-width:520px} textarea{width:100%;height:60px;font:11px monospace}
+ button{margin:2px;padding:4px 10px} .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:4px 0}
  table{border-collapse:collapse} td,th{padding:2px 10px;text-align:right;border-bottom:1px solid #333}
- canvas{background:#000;width:100%;height:160px} .ok{color:#6c6} .bad{color:#e66}
- #log{font:11px monospace;white-space:pre;max-height:120px;overflow:auto;color:#999}
+ canvas{background:#000;width:100%;height:160px} .ok{color:#6c6} .bad{color:#e66} .warn{color:#fc6}
+ #log{font:11px monospace;white-space:pre-wrap;max-height:160px;overflow:auto;color:#999}
+ #diag{padding:6px;margin:6px 0;border-left:3px solid #fc6;display:none} small{color:#999}
+ details{margin:4px 0}
 </style>
 </head>
 <body>
@@ -18,29 +21,40 @@
 
 <fieldset><legend>1. Connect</legend>
  <div class="row">
-  Signaling:
-  <label><input type="radio" name="sig" value="bc" checked> Same browser (2 tabs)</label>
-  <label><input type="radio" name="sig" value="manual"> Manual copy/paste (2 devices)</label>
+  <label><input type="radio" name="sig" value="bc" checked> Same computer (2 windows)</label>
+  <label><input type="radio" name="sig" value="manual"> Two devices (copy/paste)</label>
  </div>
- <div class="row">STUN: <input id="stun" size="40" value="" placeholder="empty = LAN/same PC; e.g. stun:stun.l.google.com:19302"></div>
+ <ol id="steps" style="margin:4px 0"></ol>
  <div class="row">
-  <button id="btnA">Start as Peer A (offerer)</button>
-  <button id="btnB">Start as Peer B (answerer)</button>
-  <span id="state">idle</span>
+  <button id="btnA">Start as Peer A</button>
+  <button id="btnB">Start as Peer B</button>
+  <button id="btnReset2">Disconnect / reset</button>
+  State: <b id="state">idle</b>
  </div>
  <div id="manual" style="display:none">
-  Local SDP (copy to the other peer):<textarea id="localSdp" readonly></textarea>
-  Remote SDP (paste from the other peer):<textarea id="remoteSdp"></textarea>
-  <button id="btnApply">Apply remote SDP</button>
+  <div class="row">My code (send to the other device): <button id="btnCopy">Copy</button> <small id="copied"></small></div>
+  <textarea id="localSdp" readonly placeholder="appears here after Start (takes up to 5 s)"></textarea>
+  Other device's code (paste here):<textarea id="remoteSdp"></textarea>
+  <button id="btnApply">Apply</button>
  </div>
+ <div id="diag"></div>
+ <details><summary>Network settings (saved in this browser)</summary>
+  <div class="row">STUN (comma separated):</div>
+  <input type="text" id="stun" value="stun:stun.l.google.com:19302, stun:stun.cloudflare.com:3478">
+  <div class="row">TURN relay (optional, only if direct fails). Free account: metered.ca/tools/openrelay</div>
+  <input type="text" id="turnUrl" placeholder="turn:xxx.relay.metered.ca:80, turns:xxx.relay.metered.ca:443?transport=tcp">
+  <div class="row">user <input type="text" id="turnUser" style="width:180px"> password <input type="text" id="turnPass" style="width:180px"></div>
+  <div class="row"><label><input type="checkbox" id="forceRelay"> Force TURN relay (test the relay path)</label></div>
+  <div class="row"><label><input type="checkbox" id="unlock"> Unlock local addresses (asks mic permission once, nothing recorded; needed in Safari)</label></div>
+ </details>
 </fieldset>
 
 <fieldset><legend>2. Simulate</legend>
  <div class="row">
   <label><input type="checkbox" id="lead"> This peer leads motion</label>
-  Motion rate <input type="number" id="motionHz" value="100"> Hz
-  Pressure rate <input type="number" id="pressHz" value="50"> Hz
-  Stroke freq <input type="number" id="strokeHz" value="1.5" step="0.1"> Hz
+  Motion <input type="number" id="motionHz" value="100"> Hz
+  Pressure <input type="number" id="pressHz" value="50"> Hz
+  Stroke <input type="number" id="strokeHz" value="1.5" step="0.1"> Hz
  </div>
  <div class="row">Injected impairment (outgoing, per direction):
   delay <input type="number" id="delay" value="0"> ms
@@ -52,21 +66,23 @@
 
 <fieldset><legend>3. Results (RTT measured on this peer)</legend>
  <table><tr><th></th><th>n</th><th>mean</th><th>p50</th><th>p95</th><th>p99</th><th>max</th><th>jitter</th><th>loss %</th><th>one-way est.</th></tr>
-  <tr><td>motion</td><td colspan="9" id="s_motion">-</td></tr>
-  <tr><td>pressure</td><td colspan="9" id="s_press">-</td></tr>
+  <tr><td>motion</td><td>-</td></tr>
+  <tr><td>pressure</td><td>-</td></tr>
  </table>
  <div id="verdict"></div>
  <div id="route" style="color:#999"></div>
- RTT over time (ms) and follower depth (green = sent by leader, orange = received here):
+ RTT dots (ms, line = 100 ms) and depth (green = sent by leader, orange = received here):
  <canvas id="cv" width="900" height="160"></canvas>
- <div id="log"></div>
+ Log:<div id="log"></div>
 </fieldset>
 
 <script>
 // ---------- helpers ----------
 const $ = id => document.getElementById(id);
-const log = m => { $('log').textContent += m + '\n'; $('log').scrollTop = 1e9; };
+const log = m => { $('log').textContent += new Date().toLocaleTimeString() + '  ' + m + '\n'; $('log').scrollTop = 1e9; };
 const now = () => performance.now();
+const isSafari = /^((?!chrome|chromium|crios|android).)*safari/i.test(navigator.userAgent);
+const manual = () => document.querySelector('input[name=sig]:checked').value === 'manual';
 
 // Binary packet, 20 bytes: type u8 | stream u8 | pad u16 | seq u32 | t f64 | value f32
 // type: 1 = data, 2 = echo.  stream: 1 = motion, 2 = pressure
@@ -80,58 +96,152 @@ function unpack(b) {
   return { type: v.getUint8(0), stream: v.getUint8(1), seq: v.getUint32(4), t: v.getFloat64(8), value: v.getFloat32(16) };
 }
 
+// ---------- diagnosis ----------
+function diag(html, cls) { const d = $('diag'); d.style.display = html ? '' : 'none'; d.innerHTML = html || ''; d.className = cls || ''; }
+// Candidate types found in an SDP: host = local address, srflx = public address learned via STUN, relay = TURN
+function candTypes(sdp) {
+  const t = { host: 0, srflx: 0, prflx: 0, relay: 0, mdns: 0 };
+  for (const m of (sdp || '').matchAll(/a=candidate:\S+ \d+ \S+ \d+ (\S+) \d+ typ (\w+)/g)) { t[m[2]]++; if (m[1].endsWith('.local')) t.mdns++; }
+  return t;
+}
+const fmt = t => `host ${t.host}, stun ${t.srflx}, turn ${t.relay}`;
+function explainFailure() {
+  const L = candTypes(pc?.localDescription?.sdp), R = candTypes(pc?.remoteDescription?.sdp);
+  const hasTurn = !!$('turnUrl').value.trim(), hasStun = !!$('stun').value.trim();
+  let why;
+  if ($('forceRelay').checked && !L.relay) why = '"Force TURN relay" is on, but no working TURN server is set. Untick it or fill the TURN fields.';
+  else if (!L.host && !L.srflx && !L.relay) why = 'This device found no network address at all. In Safari, tick "Unlock local addresses" and allow the mic prompt. Also turn off any VPN.';
+  else if (!R.host && !R.srflx && !R.relay) why = 'The other device sent no network address. Make it tick "Unlock local addresses" (Safari) and redo the exchange.';
+  else if (manual() && hasStun && !L.srflx) why = 'STUN server not reachable from this device (firewall, VPN or captive Wi-Fi). Try another network or add a TURN relay.';
+  else if (manual() && hasStun && !R.srflx) why = 'STUN server not reachable from the other device. Try another network there or add a TURN relay.';
+  else if (L.relay || R.relay) why = 'Even the TURN relay path failed. Check the TURN user/password and URL (try the turns:...:443 one).';
+  else if (manual()) why = 'Both devices found their public address, but one network (often 4G or a company/school network) blocks direct peer-to-peer links. Fix: add a free TURN relay in Network settings on BOTH devices (metered.ca/tools/openrelay, free signup), then Disconnect/reset and redo the exchange.';
+  else why = 'Two windows on one computer should always connect. Use two separate windows (not tabs), open via http://localhost, and in Safari allow the mic prompt.';
+  diag(`<b class="bad">Connection failed.</b> ${why}<br><small>Addresses found - this device: ${fmt(L)}; other device: ${fmt(R)}</small>`);
+  log('FAILED: ' + why);
+}
+
 // ---------- WebRTC ----------
-let pc, dc, bc;
+let pc, dc, bc, role = null, connectTimer;
+const PREFS = ['stun', 'turnUrl', 'turnUser', 'turnPass'];
+function iceServers() {
+  const list = [], s = $('stun').value.split(',').map(x => x.trim()).filter(Boolean);
+  if (s.length) list.push({ urls: s });
+  const t = $('turnUrl').value.split(',').map(x => x.trim()).filter(Boolean);
+  if (t.length) list.push({ urls: t, username: $('turnUser').value.trim(), credential: $('turnPass').value.trim() });
+  return list;
+}
+async function unlock() {
+  // Safari hides local (host) addresses unless the page has capture permission.
+  if (!$('unlock').checked) return;
+  if (!navigator.mediaDevices?.getUserMedia) { log('mic API unavailable: open via http://localhost or https, not file://'); return; }
+  try { (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach(t => t.stop()); log('local addresses unlocked (mic stopped immediately)'); }
+  catch (e) { log('mic permission refused (' + e.name + '): local addresses stay hidden'); }
+}
 function makePC() {
-  const s = $('stun').value.trim();
-  pc = new RTCPeerConnection({ iceServers: s ? [{ urls: s }] : [] });
-  pc.onconnectionstatechange = () => { $('state').textContent = pc.connectionState; log('pc: ' + pc.connectionState); if (pc.connectionState === 'connected') showRoute(); };
+  closePC();
+  PREFS.forEach(k => localStorage.setItem('sim_' + k, $(k).value));
+  const relayOnly = $('forceRelay').checked;
+  if (relayOnly && !$('turnUrl').value.trim()) log('Force TURN is on but no TURN server set: this cannot connect.');
+  pc = new RTCPeerConnection({ iceServers: iceServers(), iceTransportPolicy: relayOnly ? 'relay' : 'all' });
+  pc.onconnectionstatechange = () => {
+    const s = pc.connectionState; $('state').textContent = s; log('connection: ' + s);
+    if (s === 'connected') { clearTimeout(connectTimer); diag(''); showRoute(); }
+    if (s === 'failed') { clearTimeout(connectTimer); explainFailure(); }
+    if (s === 'disconnected') diag('<span class="warn">Link interrupted. It may recover by itself within a few seconds; if it turns "failed", press Disconnect/reset and connect again.</span>');
+  };
+  pc.oniceconnectionstatechange = () => log('ice: ' + pc.iceConnectionState);
   pc.ondatachannel = e => setupDC(e.channel);
-  // Trickle ICE over BroadcastChannel; manual mode waits for full gathering instead
-  pc.onicecandidate = e => { if (e.candidate && bc) bc.postMessage({ cand: e.candidate.toJSON() }); };
+  $('state').textContent = 'starting';
+}
+function closePC() {
+  timers.forEach(clearInterval); timers = []; clearTimeout(connectTimer);
+  if (dc) try { dc.close(); } catch (e) {}
+  if (pc) try { pc.close(); } catch (e) {}
+  pc = dc = null; $('state').textContent = 'idle'; $('route').textContent = '';
 }
 function setupDC(ch) {
   dc = ch; dc.binaryType = 'arraybuffer';
-  dc.onopen = () => { log('datachannel open (DTLS-encrypted)'); startLoops(); };
-  dc.onmessage = e => onPacket(unpack(e.data));
+  dc.onopen = () => { log('data channel open (DTLS-encrypted end to end)'); startLoops(); };
+  dc.onclose = () => log('data channel closed');
+  dc.onmessage = e => { if (e.data instanceof ArrayBuffer) onPacket(unpack(e.data)); };
 }
-const waitIce = () => new Promise(r => { if (pc.iceGatheringState === 'complete') r(); else pc.addEventListener('icegatheringstatechange', () => pc.iceGatheringState === 'complete' && r()); });
-const manual = () => document.querySelector('input[name=sig]:checked').value === 'manual';
-
+// Non-trickle ICE: wait until all addresses are gathered (max 5 s), then send ONE complete code.
+// Simpler and more robust than sending addresses one by one.
+function gathered() {
+  return new Promise(r => {
+    if (pc.iceGatheringState === 'complete') return r();
+    const t = setTimeout(r, 5000);
+    pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); r(); } });
+  });
+}
+async function localCode() {
+  await gathered();
+  const d = pc.localDescription, c = candTypes(d.sdp);
+  log(`addresses gathered: ${fmt(c)}${c.mdns ? ' (' + c.mdns + ' hidden as .local)' : ''}`);
+  if (!c.host && !c.srflx && !c.relay) explainFailure();
+  return { type: d.type, sdp: d.sdp };
+}
+function armTimeout() {
+  clearTimeout(connectTimer);
+  connectTimer = setTimeout(() => { if (pc && pc.connectionState !== 'connected') explainFailure(); }, 20000);
+}
 async function startA() {
-  makePC();
+  diag(''); role = 'A'; await unlock(); makePC();
   // Unordered + no retransmits = UDP-like. A late motion sample is useless, so never resend it.
   setupDC(pc.createDataChannel('rt', { ordered: false, maxRetransmits: 0 }));
   await pc.setLocalDescription(await pc.createOffer());
-  if (manual()) { await waitIce(); $('localSdp').value = JSON.stringify(pc.localDescription); }
-  else bc.postMessage({ sdp: pc.localDescription.toJSON() });
+  const code = await localCode();
   $('lead').checked = true;
+  if (manual()) { $('localSdp').value = JSON.stringify(code); log('Peer A: send "My code" to the other device, then paste its reply and Apply.'); }
+  else { bc.postMessage({ offer: code }); log('Peer A: offer sent to the other window'); }
 }
 async function startB() {
-  makePC();
-  if (manual()) log('Paste Peer A\'s SDP, then Apply.');
-  else bc.postMessage({ hello: 1 });
+  diag(''); role = 'B'; await unlock(); makePC();
+  if (manual()) log('Peer B: paste Peer A\'s code below and press Apply.');
+  else { bc.postMessage({ hello: 1 }); log('Peer B: waiting for Peer A'); }
 }
-async function applyRemote(desc) {
-  await pc.setRemoteDescription(desc);
-  if (desc.type === 'offer') {
-    await pc.setLocalDescription(await pc.createAnswer());
-    if (manual()) { await waitIce(); $('localSdp').value = JSON.stringify(pc.localDescription); }
-    else bc.postMessage({ sdp: pc.localDescription.toJSON() });
-  }
+async function onOffer(offer) {
+  if (!pc || pc.signalingState !== 'stable' || pc.remoteDescription) return;
+  await pc.setRemoteDescription(offer);
+  await pc.setLocalDescription(await pc.createAnswer());
+  const code = await localCode();
+  if (manual()) { $('localSdp').value = JSON.stringify(code); log('Peer B: send "My code" back to Peer A.'); }
+  else bc.postMessage({ answer: code });
+  armTimeout();
+}
+async function onAnswer(ans) {
+  if (!pc || pc.signalingState !== 'have-local-offer') return;
+  await pc.setRemoteDescription(ans); log('answer applied, connecting...'); armTimeout();
+}
+async function applyManual() {
+  let code;
+  try { code = JSON.parse($('remoteSdp').value.trim()); } catch (e) { diag('<b class="bad">That code is incomplete or damaged.</b> Copy it again with the Copy button, the whole text.'); return; }
+  try {
+    if (code.type === 'offer') { if (role !== 'B' || !pc) await startB(); await onOffer(code); }
+    else if (code.type === 'answer') { if (role !== 'A' || !pc) { diag('<b class="bad">This is a reply code.</b> Paste it on the device that pressed "Start as Peer A".'); return; } await onAnswer(code); }
+  } catch (e) { diag('<b class="bad">Could not apply the code:</b> ' + e.message + '. Press Disconnect/reset on both devices and start over.'); }
 }
 function initBC() {
+  if (!('BroadcastChannel' in window)) { log('BroadcastChannel unsupported: use Two devices mode'); return; }
   bc = new BroadcastChannel('syncdevice-sim');
   bc.onmessage = async ({ data }) => {
-    if (!pc) return;
-    if (data.sdp) await applyRemote(data.sdp);
-    if (data.cand) try { await pc.addIceCandidate(data.cand); } catch (e) {}
+    if (manual()) return;
+    try {
+      if (data.hello && role === 'A' && pc?.localDescription && !pc.remoteDescription) bc.postMessage({ offer: pc.localDescription.toJSON() }); // B started late: resend
+      if (data.offer && role === 'B') await onOffer(data.offer);
+      if (data.answer && role === 'A') await onAnswer(data.answer);
+    } catch (e) { log('signaling error: ' + e.message); }
   };
 }
 async function showRoute() {
-  const st = await pc.getStats(); let pair, cands = {};
-  st.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r; if (r.type.endsWith('candidate')) cands[r.id] = r; });
-  if (pair) $('route').textContent = `route: local ${cands[pair.localCandidateId]?.candidateType} -> remote ${cands[pair.remoteCandidateId]?.candidateType} (host = direct LAN, srflx = via NAT/STUN, relay = TURN)`;
+  const st = await pc.getStats(); let pair, c = {};
+  st.forEach(r => { if (r.type === 'transport' && r.selectedCandidatePairId) pair = st.get(r.selectedCandidatePairId); if (r.type.endsWith('candidate')) c[r.id] = r; });
+  if (!pair) st.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r; });
+  if (!pair) return;
+  const l = c[pair.localCandidateId]?.candidateType, r = c[pair.remoteCandidateId]?.candidateType;
+  const name = { host: 'direct (local network)', srflx: 'direct through NAT (via STUN)', prflx: 'direct', relay: 'via TURN relay' };
+  $('route').textContent = `Route: ${name[l] || l} -> ${name[r] || r}. Relay adds latency but stays encrypted end to end.`;
 }
 
 // ---------- impairment (applied to every outgoing packet) ----------
@@ -228,10 +338,29 @@ function csv() {
 }
 
 // ---------- UI wiring ----------
+
+// ---------- UI wiring ----------
+const STEPS = {
+  bc: ['Open this page twice as two separate windows side by side (not tabs).', 'Window 1: Start as Peer B. Window 2: Start as Peer A.', 'Safari: allow the mic prompt in both (unlocks local addresses; nothing is recorded).'],
+  manual: ['Both devices: open this page (same link or file).', 'Device 1: Start as Peer A, wait for "My code", press Copy, send it to device 2 (e.g. message to yourself).', 'Device 2: paste into "Other device\'s code", Apply. Copy ITS "My code" and send it back.', 'Device 1: paste it, Apply. State turns "connected" within seconds.', 'If it says failed, follow the yellow box (usually: add a free TURN relay).'],
+};
+function showSteps() { $('steps').innerHTML = STEPS[manual() ? 'manual' : 'bc'].map(s => `<li>${s}</li>`).join(''); $('manual').style.display = manual() ? '' : 'none'; }
 initBC();
-document.querySelectorAll('input[name=sig]').forEach(r => r.onchange = () => $('manual').style.display = manual() ? '' : 'none');
-$('btnA').onclick = startA; $('btnB').onclick = startB;
-$('btnApply').onclick = () => applyRemote(JSON.parse($('remoteSdp').value));
+PREFS.forEach(k => { const v = localStorage.getItem('sim_' + k); if (v !== null && v !== '') $(k).value = v; });
+if (isSafari) $('unlock').checked = true;
+if (location.protocol === 'file:') log('Opened as a file. Works in Chrome; for Safari serve it: python3 -m http.server 8000, then http://localhost:8000');
+if (!window.RTCPeerConnection) diag('<b class="bad">This browser has no WebRTC.</b> Use a current Chrome, Safari or Firefox.');
+document.querySelectorAll('input[name=sig]').forEach(r => r.onchange = showSteps); showSteps();
+document.addEventListener('visibilitychange', () => { if (document.hidden && dc) log('warning: this window is hidden, the browser slows its timers and RTT will look worse'); });
+$('btnA').onclick = () => startA().catch(e => diag('<b class="bad">Start failed:</b> ' + e.message));
+$('btnB').onclick = () => startB().catch(e => diag('<b class="bad">Start failed:</b> ' + e.message));
+$('btnReset2').onclick = () => { closePC(); role = null; $('localSdp').value = ''; $('remoteSdp').value = ''; diag(''); log('reset'); };
+$('btnApply').onclick = applyManual;
+$('btnCopy').onclick = async () => {
+  const t = $('localSdp');
+  try { await navigator.clipboard.writeText(t.value); } catch (e) { t.select(); document.execCommand('copy'); }
+  $('copied').textContent = 'copied'; setTimeout(() => $('copied').textContent = '', 1500);
+};
 $('btnReset').onclick = () => { samples = { 1: [], 2: [] }; lost = { 1: 0, 2: 0 }; };
 $('btnCsv').onclick = csv;
 ['motionHz', 'pressHz'].forEach(id => $(id).onchange = () => dc && dc.readyState === 'open' && startLoops());
