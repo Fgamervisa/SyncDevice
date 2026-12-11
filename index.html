@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SyncDevice - WebRTC latency sim</title>
+<style>
+ body{font:14px system-ui,sans-serif;margin:16px;max-width:900px;background:#111;color:#ddd}
+ fieldset{border:1px solid #444;margin:8px 0;padding:8px}
+ input[type=number]{width:70px} textarea{width:100%;height:70px;font:11px monospace}
+ button{margin:2px} .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+ table{border-collapse:collapse} td,th{padding:2px 10px;text-align:right;border-bottom:1px solid #333}
+ canvas{background:#000;width:100%;height:160px} .ok{color:#6c6} .bad{color:#e66}
+ #log{font:11px monospace;white-space:pre;max-height:120px;overflow:auto;color:#999}
+</style>
+</head>
+<body>
+<h2>SyncDevice - WebRTC P2P latency simulator</h2>
+
+<fieldset><legend>1. Connect</legend>
+ <div class="row">
+  Signaling:
+  <label><input type="radio" name="sig" value="bc" checked> Same browser (2 tabs)</label>
+  <label><input type="radio" name="sig" value="manual"> Manual copy/paste (2 devices)</label>
+ </div>
+ <div class="row">STUN: <input id="stun" size="40" value="" placeholder="empty = LAN/same PC; e.g. stun:stun.l.google.com:19302"></div>
+ <div class="row">
+  <button id="btnA">Start as Peer A (offerer)</button>
+  <button id="btnB">Start as Peer B (answerer)</button>
+  <span id="state">idle</span>
+ </div>
+ <div id="manual" style="display:none">
+  Local SDP (copy to the other peer):<textarea id="localSdp" readonly></textarea>
+  Remote SDP (paste from the other peer):<textarea id="remoteSdp"></textarea>
+  <button id="btnApply">Apply remote SDP</button>
+ </div>
+</fieldset>
+
+<fieldset><legend>2. Simulate</legend>
+ <div class="row">
+  <label><input type="checkbox" id="lead"> This peer leads motion</label>
+  Motion rate <input type="number" id="motionHz" value="100"> Hz
+  Pressure rate <input type="number" id="pressHz" value="50"> Hz
+  Stroke freq <input type="number" id="strokeHz" value="1.5" step="0.1"> Hz
+ </div>
+ <div class="row">Injected impairment (outgoing, per direction):
+  delay <input type="number" id="delay" value="0"> ms
+  jitter &plusmn;<input type="number" id="jitter" value="0"> ms
+  loss <input type="number" id="loss" value="0" step="0.5"> %
+ </div>
+ <div class="row"><button id="btnReset">Reset stats</button><button id="btnCsv">Export CSV</button></div>
+</fieldset>
+
+<fieldset><legend>3. Results (RTT measured on this peer)</legend>
+ <table><tr><th></th><th>n</th><th>mean</th><th>p50</th><th>p95</th><th>p99</th><th>max</th><th>jitter</th><th>loss %</th><th>one-way est.</th></tr>
+  <tr><td>motion</td><td colspan="9" id="s_motion">-</td></tr>
+  <tr><td>pressure</td><td colspan="9" id="s_press">-</td></tr>
+ </table>
+ <div id="verdict"></div>
+ <div id="route" style="color:#999"></div>
+ RTT over time (ms) and follower depth (green = sent by leader, orange = received here):
+ <canvas id="cv" width="900" height="160"></canvas>
+ <div id="log"></div>
+</fieldset>
+
+<script>
+// ---------- helpers ----------
+const $ = id => document.getElementById(id);
+const log = m => { $('log').textContent += m + '\n'; $('log').scrollTop = 1e9; };
+const now = () => performance.now();
+
+// Binary packet, 20 bytes: type u8 | stream u8 | pad u16 | seq u32 | t f64 | value f32
+// type: 1 = data, 2 = echo.  stream: 1 = motion, 2 = pressure
+function pack(type, stream, seq, t, value) {
+  const b = new ArrayBuffer(20), v = new DataView(b);
+  v.setUint8(0, type); v.setUint8(1, stream); v.setUint32(4, seq); v.setFloat64(8, t); v.setFloat32(16, value);
+  return b;
+}
+function unpack(b) {
+  const v = new DataView(b);
+  return { type: v.getUint8(0), stream: v.getUint8(1), seq: v.getUint32(4), t: v.getFloat64(8), value: v.getFloat32(16) };
+}
+
+// ---------- WebRTC ----------
+let pc, dc, bc;
+function makePC() {
+  const s = $('stun').value.trim();
+  pc = new RTCPeerConnection({ iceServers: s ? [{ urls: s }] : [] });
+  pc.onconnectionstatechange = () => { $('state').textContent = pc.connectionState; log('pc: ' + pc.connectionState); if (pc.connectionState === 'connected') showRoute(); };
+  pc.ondatachannel = e => setupDC(e.channel);
+  // Trickle ICE over BroadcastChannel; manual mode waits for full gathering instead
+  pc.onicecandidate = e => { if (e.candidate && bc) bc.postMessage({ cand: e.candidate.toJSON() }); };
+}
+function setupDC(ch) {
+  dc = ch; dc.binaryType = 'arraybuffer';
+  dc.onopen = () => { log('datachannel open (DTLS-encrypted)'); startLoops(); };
+  dc.onmessage = e => onPacket(unpack(e.data));
+}
+const waitIce = () => new Promise(r => { if (pc.iceGatheringState === 'complete') r(); else pc.addEventListener('icegatheringstatechange', () => pc.iceGatheringState === 'complete' && r()); });
+const manual = () => document.querySelector('input[name=sig]:checked').value === 'manual';
+
+async function startA() {
+  makePC();
+  // Unordered + no retransmits = UDP-like. A late motion sample is useless, so never resend it.
+  setupDC(pc.createDataChannel('rt', { ordered: false, maxRetransmits: 0 }));
+  await pc.setLocalDescription(await pc.createOffer());
+  if (manual()) { await waitIce(); $('localSdp').value = JSON.stringify(pc.localDescription); }
+  else bc.postMessage({ sdp: pc.localDescription.toJSON() });
+  $('lead').checked = true;
+}
+async function startB() {
+  makePC();
+  if (manual()) log('Paste Peer A\'s SDP, then Apply.');
+  else bc.postMessage({ hello: 1 });
+}
+async function applyRemote(desc) {
+  await pc.setRemoteDescription(desc);
+  if (desc.type === 'offer') {
+    await pc.setLocalDescription(await pc.createAnswer());
+    if (manual()) { await waitIce(); $('localSdp').value = JSON.stringify(pc.localDescription); }
+    else bc.postMessage({ sdp: pc.localDescription.toJSON() });
+  }
+}
+function initBC() {
+  bc = new BroadcastChannel('syncdevice-sim');
+  bc.onmessage = async ({ data }) => {
+    if (!pc) return;
+    if (data.sdp) await applyRemote(data.sdp);
+    if (data.cand) try { await pc.addIceCandidate(data.cand); } catch (e) {}
+  };
+}
+async function showRoute() {
+  const st = await pc.getStats(); let pair, cands = {};
+  st.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r; if (r.type.endsWith('candidate')) cands[r.id] = r; });
+  if (pair) $('route').textContent = `route: local ${cands[pair.localCandidateId]?.candidateType} -> remote ${cands[pair.remoteCandidateId]?.candidateType} (host = direct LAN, srflx = via NAT/STUN, relay = TURN)`;
+}
+
+// ---------- impairment (applied to every outgoing packet) ----------
+function send(buf) {
+  if (!dc || dc.readyState !== 'open') return;
+  if (Math.random() * 100 < +$('loss').value) return;
+  const d = +$('delay').value + (Math.random() * 2 - 1) * +$('jitter').value;
+  d > 0 ? setTimeout(() => dc.readyState === 'open' && dc.send(buf), d) : dc.send(buf);
+}
+
+// ---------- simulated device streams ----------
+let seq = { 1: 0, 2: 0 }, pending = { 1: new Map(), 2: new Map() }, samples = { 1: [], 2: [] };
+let trace = []; // {t, sent, recv}
+const t0 = now();
+const depthAt = t => 0.5 + 0.5 * Math.sin(2 * Math.PI * +$('strokeHz').value * (t - t0) / 1000); // 0..1 normalized depth
+let lastRecvDepth = 0, timers = [];
+
+function startLoops() {
+  timers.forEach(clearInterval);
+  timers = [
+    setInterval(() => { // motion: only the leader sends
+      if (!$('lead').checked) return;
+      const t = now(), d = depthAt(t);
+      pending[1].set(seq[1], t); send(pack(1, 1, seq[1]++, t, d));
+      trace.push({ t, sent: d, recv: null });
+    }, 1000 / +$('motionHz').value),
+    setInterval(() => { // pressure: always two-way
+      const t = now(), p = 0.5 + 0.3 * Math.sin((t - t0) / 700) + 0.05 * Math.random();
+      pending[2].set(seq[2], t); send(pack(1, 2, seq[2]++, t, p));
+    }, 1000 / +$('pressHz').value),
+    setInterval(sweep, 500),
+    setInterval(render, 250),
+  ];
+}
+function onPacket(p) {
+  if (p.type === 1) { // data from peer: use it, then echo timestamp back
+    if (p.stream === 1) { lastRecvDepth = p.value; trace.push({ t: now(), sent: null, recv: p.value }); }
+    send(pack(2, p.stream, p.seq, p.t, 0));
+  } else { // echo of our own packet: RTT
+    const t = pending[p.stream].get(p.seq);
+    if (t === undefined) return;
+    pending[p.stream].delete(p.seq);
+    samples[p.stream].push({ seq: p.seq, sentAt: t, rtt: now() - t });
+  }
+}
+let lost = { 1: 0, 2: 0 };
+function sweep() { // anything not echoed within 1 s counts as lost
+  const lim = now() - 1000;
+  for (const s of [1, 2]) for (const [k, t] of pending[s]) if (t < lim) { pending[s].delete(k); lost[s]++; }
+  const cut = now() - 10000; trace = trace.filter(x => x.t > cut);
+}
+
+// ---------- statistics ----------
+function stats(arr, lostN) {
+  if (!arr.length) return null;
+  const w = arr.slice(-2000).map(x => x.rtt), s = [...w].sort((a, b) => a - b);
+  const q = p => s[Math.min(s.length - 1, Math.floor(p * s.length))];
+  const mean = w.reduce((a, b) => a + b, 0) / w.length;
+  let j = 0; for (let i = 1; i < w.length; i++) j += Math.abs(w[i] - w[i - 1]); j /= Math.max(1, w.length - 1);
+  return { n: arr.length, mean, p50: q(.5), p95: q(.95), p99: q(.99), max: s[s.length - 1], jitter: j, loss: 100 * lostN / (arr.length + lostN) };
+}
+const f = x => x.toFixed(1);
+function render() {
+  for (const [id, s] of [['m', 1], ['p', 2]]) {
+    const tr = document.querySelectorAll('table tr')[s];
+    while (tr.cells.length > 1) tr.deleteCell(1);
+    const st = stats(samples[s], lost[s]);
+    const vals = st ? [st.n, f(st.mean), f(st.p50), f(st.p95), f(st.p99), f(st.max), f(st.jitter), f(st.loss), f(st.p50 / 2)] : ['-'];
+    vals.forEach(v => tr.insertCell().textContent = v);
+  }
+  const all = stats([...samples[1], ...samples[2]], 0);
+  if (all) $('verdict').innerHTML = all.p95 < 100
+    ? `<span class="ok">p95 RTT ${f(all.p95)} ms &lt; 100 ms target</span>`
+    : `<span class="bad">p95 RTT ${f(all.p95)} ms exceeds 100 ms target</span>`;
+  draw();
+}
+function draw() {
+  const c = $('cv'), g = c.getContext('2d'), W = c.width, H = c.height, tn = now(), span = 10000;
+  g.clearRect(0, 0, W, H);
+  const x = t => W - (tn - t) / span * W;
+  g.strokeStyle = '#333'; g.beginPath(); const y100 = H - 100 / 200 * H; g.moveTo(0, y100); g.lineTo(W, y100); g.stroke(); // 100 ms line (scale 0-200 ms)
+  g.fillStyle = '#69f';
+  for (const s of [1, 2]) for (const p of samples[s].slice(-3000)) if (tn - p.sentAt < span) g.fillRect(x(p.sentAt), H - Math.min(p.rtt, 200) / 200 * H, 2, 2);
+  for (const [key, col] of [['sent', '#6c6'], ['recv', '#f93']]) {
+    g.strokeStyle = col; g.beginPath(); let first = true;
+    for (const p of trace) if (p[key] !== null) { const yy = H - p[key] * H; first ? g.moveTo(x(p.t), yy) : g.lineTo(x(p.t), yy); first = false; }
+    g.stroke();
+  }
+}
+function csv() {
+  let out = 'stream,seq,sent_ms,rtt_ms\n';
+  for (const s of [1, 2]) for (const p of samples[s]) out += `${s === 1 ? 'motion' : 'pressure'},${p.seq},${p.sentAt.toFixed(3)},${p.rtt.toFixed(3)}\n`;
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([out], { type: 'text/csv' })); a.download = 'rtt.csv'; a.click();
+}
+
+// ---------- UI wiring ----------
+initBC();
+document.querySelectorAll('input[name=sig]').forEach(r => r.onchange = () => $('manual').style.display = manual() ? '' : 'none');
+$('btnA').onclick = startA; $('btnB').onclick = startB;
+$('btnApply').onclick = () => applyRemote(JSON.parse($('remoteSdp').value));
+$('btnReset').onclick = () => { samples = { 1: [], 2: [] }; lost = { 1: 0, 2: 0 }; };
+$('btnCsv').onclick = csv;
+['motionHz', 'pressHz'].forEach(id => $(id).onchange = () => dc && dc.readyState === 'open' && startLoops());
+</script>
+</body>
+</html>
